@@ -1,0 +1,132 @@
+// tiny-ava service worker: message relay, offscreen engine lifecycle, context menu, shortcuts.
+"use strict";
+importScripts("voices.js");
+
+const OFFSCREEN_URL = "offscreen.html";
+const DEFAULTS = {
+  voice: AvaVoices.DEFAULT_VOICE, speed: 1.0, pitch: 0, pitchRange: 1.05, pauseMs: 140, volume: 1.0,
+  showButton: true, persianOnly: true, dictionary: {},
+};
+
+async function getSettings() {
+  const s = { ...DEFAULTS, ...(await chrome.storage.sync.get(DEFAULTS)) };
+  const v = AvaVoices.byId(s.voice);
+  return { ...s, engine: v.engine, model: v.model, speaker: v.speaker };
+}
+
+const NO_ENGINE = Symbol("no-engine");
+let creating = null;
+async function hasOffscreen() {
+  const ctxs = await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] });
+  return ctxs.length > 0;
+}
+async function ensureOffscreen() {
+  if (await hasOffscreen()) return;
+  if (!creating) {
+    creating = chrome.offscreen.createDocument({
+      url: OFFSCREEN_URL,
+      reasons: ["AUDIO_PLAYBACK", "WORKERS"],
+      justification: "Runs the offline Persian TTS model in a worker and plays the synthesized speech.",
+    }).finally(() => { creating = null; });
+  }
+  await creating;
+}
+
+async function toOffscreen(msg, { create = false } = {}) {
+  if (create) await ensureOffscreen();
+  else if (!(await hasOffscreen())) return NO_ENGINE;
+  return chrome.runtime.sendMessage({ target: "offscreen", ...msg }).catch(() => undefined);
+}
+
+async function speak(text, tabId, frameId = 0, overrides = null) {
+  text = (text || "").trim();
+  if (!text) return;
+  const settings = { ...(await getSettings()), ...(overrides || {}) };
+  if (tabId != null) sendToTab(tabId, { type: "ava-state", state: "loading", index: 0, total: 0, sentence: "" }, frameId);
+  await toOffscreen({ cmd: "speak", text, tabId, frameId, settings }, { create: true });
+}
+
+function sendToTab(tabId, msg, frameId = 0) {
+  if (tabId == null) return;
+  chrome.tabs.sendMessage(tabId, msg, { frameId: frameId || 0 }).catch(() => {});
+}
+
+function setBadge(state) {
+  const on = state === "playing" || state === "loading" || state === "paused";
+  chrome.action.setBadgeBackgroundColor({ color: state === "paused" ? "#9a6b00" : "#0f7b6c" });
+  chrome.action.setBadgeText({ text: on ? (state === "paused" ? "❚❚" : "▶") : "" });
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.target !== "bg") return;
+
+  // Events coming from the offscreen engine -> relay to the page (and popup listens directly).
+  if (msg.event === "state") {
+    setBadge(msg.state);
+    sendToTab(msg.tabId, { type: "ava-state", ...msg }, msg.frameId);
+    return;
+  }
+
+  const tabId = sender.tab ? sender.tab.id : msg.tabId ?? null;
+  const frameId = sender.tab ? sender.frameId : 0;
+  switch (msg.cmd) {
+    case "speak": speak(msg.text, tabId, frameId); break;
+    case "preview": { // popup voice card: speak a sample with that voice, without saving it
+      const v = AvaVoices.byId(msg.voice);
+      speak(msg.text, null, 0, { engine: v.engine, model: v.model, speaker: v.speaker, speed: v.speed, pitch: v.pitch, pitchRange: v.pitchRange, pauseMs: v.pauseMs });
+      break;
+    }
+    case "stop": case "pause": case "resume": case "toggle":
+      toOffscreen({ cmd: msg.cmd }).then((r) => { if (r === NO_ENGINE) sendToTab(tabId, { type: "ava-state", state: "stopped" }, frameId); });
+      break;
+    case "skip": toOffscreen({ cmd: "skip", delta: msg.delta }); break;
+    case "status":
+      toOffscreen({ cmd: "status" }).then((r) => sendResponse(r && r !== NO_ENGINE ? r : { active: false }));
+      return true;
+  }
+});
+
+// Live settings changes (speed/pitch/volume) apply to the reading in progress.
+chrome.storage.onChanged.addListener(async (_changes, area) => {
+  if (area !== "sync") return;
+  toOffscreen({ cmd: "settings", settings: await getSettings() });
+});
+
+// Tabs that were already open when the extension was installed/updated have no (or an orphaned)
+// content script: inject a fresh one so the button works without a page refresh.
+async function injectIntoOpenTabs() {
+  const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*", "file:///*"] });
+  await Promise.all(tabs.map((t) =>
+    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["content.js"] }).catch(() => {})));
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  injectIntoOpenTabs();
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: "ava-read", title: "خواندن با آوا 🔊", contexts: ["selection"] });
+    chrome.contextMenus.create({ id: "ava-read-page", title: "خواندن متن اصلی صفحه با آوا", contexts: ["page"] });
+  });
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (!tab) return;
+  if (info.menuItemId === "ava-read") {
+    // Prefer the content script's copy: it keeps line breaks (better sentence splitting).
+    const frameId = info.frameId || 0;
+    const r = await chrome.tabs.sendMessage(tab.id, { type: "ava-get-selection" }, { frameId }).catch(() => null);
+    speak((r && r.text) || info.selectionText, tab.id, frameId);
+  } else if (info.menuItemId === "ava-read-page") {
+    const r = await chrome.tabs.sendMessage(tab.id, { type: "ava-get-article" }).catch(() => null);
+    if (r && r.text) speak(r.text, tab.id);
+  }
+});
+
+chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command === "stop-reading") { toOffscreen({ cmd: "stop" }); return; }
+  if (command !== "read-selection" || !tab) return;
+  const r = await chrome.tabs.sendMessage(tab.id, { type: "ava-get-selection" }).catch(() => null);
+  if (r && r.text && r.text.trim()) speak(r.text, tab.id);
+  else toOffscreen({ cmd: "toggle" }); // no selection: pause / resume
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => { toOffscreen({ cmd: "stopIfTab", tabId }); });

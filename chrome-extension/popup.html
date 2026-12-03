@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <title>آوا</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" alt="" width="32" height="32">
+    <div>
+      <h1>آوا</h1>
+      <p>متن به گفتار فارسی — کاملاً آفلاین</p>
+    </div>
+  </header>
+
+  <section class="card">
+    <textarea id="text" rows="3" placeholder="متنی بنویسید یا بچسبانید…">سلام! من آوا هستم. متن را انتخاب کنید و روی آیکون بلندگو بزنید تا برایتان بخوانم.</textarea>
+    <div class="row">
+      <button id="speak" class="primary">▶ خواندن</button>
+      <button id="stop">■ توقف</button>
+      <span id="status" class="status"></span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>انتخاب صدا</h2>
+    <div id="voices" class="voices" role="radiogroup" aria-label="صدا"></div>
+  </section>
+
+  <details class="card">
+    <summary>تنظیم دستی <span id="custom" class="badge" hidden>سفارشی</span></summary>
+    <label>سرعت <output id="speedVal"></output>
+      <input type="range" id="speed" min="0.5" max="2.5" step="0.05">
+    </label>
+    <label>زیر و بمی صدا <output id="pitchVal"></output>
+      <input type="range" id="pitch" min="-4" max="4" step="0.5">
+    </label>
+    <label>حالت‌مندی لحن <output id="pitchRangeVal"></output>
+      <input type="range" id="pitchRange" min="0.6" max="1.5" step="0.05">
+    </label>
+    <label>مکث بین جمله‌ها <output id="pauseMsVal"></output>
+      <input type="range" id="pauseMs" min="0" max="600" step="20">
+    </label>
+    <label>بلندی صدا <output id="volumeVal"></output>
+      <input type="range" id="volume" min="0.2" max="1.5" step="0.05">
+    </label>
+    <label class="check"><input type="checkbox" id="showButton"> نمایش آیکون بلندگو هنگام انتخاب متن</label>
+    <label class="check"><input type="checkbox" id="persianOnly"> فقط برای متن‌هایی که حروف فارسی دارند</label>
+  </details>
+
+  <details class="card">
+    <summary>دیکشنری تلفظ</summary>
+    <p class="hint">هر خط: <code>کلمه = تلفظ</code> — مثلاً <code>GitHub = گیت‌هاب</code> یا <code>تست = تُست</code></p>
+    <textarea id="dict" rows="5" dir="auto" placeholder="Wi-Fi = وای‌فای"></textarea>
+    <button id="saveDict">ذخیره دیکشنری</button>
+  </details>
+
+  <footer>
+    میانبرها: <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> خواندن/مکث ·
+    <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> توقف
+  </footer>
+  <script src="voices.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
