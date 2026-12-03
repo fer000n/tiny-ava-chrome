@@ -31,6 +31,32 @@ async function getDubSettings() {
            speed: v.speed, pitch: v.pitch, pitchRange: v.pitchRange, pauseMs: 0 };
 }
 
+// ---- translation for video dubbing (Google Translate, the engine behind YouTube's auto-translate).
+// Caption text of a public video is sent; nothing else. Batched: many sentences per request.
+async function translateBatch(texts, sl = "auto", tl = "fa") {
+  const q = texts.map((t) => "q=" + encodeURIComponent(t)).join("&");
+  try {
+    const r = await fetch(`https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=${sl}&tl=${tl}&${q}`);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    let data = await r.json();
+    // one input -> ["text", "lang"] or "text"; several -> [["text","lang"], ...]
+    if (texts.length === 1 && !Array.isArray(data[0])) data = [data];
+    const out = data.map((x) => (Array.isArray(x) ? x[0] : x));
+    if (out.length === texts.length && out.every((x) => typeof x === "string")) return out;
+    throw new Error("unexpected shape");
+  } catch (e) {
+    // fallback endpoint, one request per sentence
+    return Promise.all(texts.map(async (t) => {
+      const r = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sl}&tl=${tl}&dt=t`, {
+        method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "q=" + encodeURIComponent(t),
+      });
+      if (!r.ok) throw new Error("translate HTTP " + r.status);
+      const d = await r.json();
+      return (d[0] || []).map((x) => x[0]).join("");
+    }));
+  }
+}
+
 const NO_ENGINE = Symbol("no-engine");
 let creating = null;
 async function hasOffscreen() {
@@ -108,6 +134,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   switch (msg.cmd) {
+    case "translate":
+      translateBatch(msg.texts || [], msg.sl || "auto", "fa")
+        .then((fa) => sendResponse({ ok: true, fa }), (e) => sendResponse({ ok: false, message: String(e.message || e) }));
+      return true;
     case "speak": speak(msg.text, tabId, frameId); break;
     case "preview": { // popup voice card: speak a sample with that voice, without saving it
       const v = AvaVoices.byId(msg.voice);

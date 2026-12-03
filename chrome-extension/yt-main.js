@@ -12,8 +12,12 @@
   const SRC = "tiny-ava-yt";
   const post = (msg) => window.postMessage({ ...msg, source: SRC, dir: "toExt" }, location.origin);
 
-  function onCaptionBody(url, body) {
-    if (!body || body.length < 20) return;
+  // Only real caption files: YouTube answers throttled requests (e.g. auto-translate, HTTP 429)
+  // with an HTML "Sorry" page, which must never be taken for captions.
+  function onCaptionBody(url, body, status) {
+    if (status !== 200 || !body || body.length < 20) return;
+    const head = body.trimStart().slice(0, 20);
+    if (!(head.startsWith("{") || head.startsWith("<?xml") || head.startsWith("<timedtext") || head.startsWith("<transcript"))) return;
     let u;
     try { u = new URL(url, location.href); } catch (_) { return; }
     post({
@@ -37,7 +41,7 @@
         try {
           const t = this.responseType === "" || this.responseType === "text" ? this.responseText
             : this.responseType === "json" ? JSON.stringify(this.response) : null;
-          if (t) onCaptionBody(this.__avaUrl, t);
+          if (t) onCaptionBody(this.__avaUrl, t, this.status);
         } catch (_) {}
       });
     }
@@ -47,7 +51,7 @@
   window.fetch = function (input, init) {
     const url = typeof input === "string" ? input : input && input.url;
     const p = F.apply(this, arguments);
-    if (isTimedText(url)) p.then((r) => r.clone().text()).then((t) => onCaptionBody(url, t)).catch(() => {});
+    if (isTimedText(url)) p.then((r) => r.clone().text().then((t) => onCaptionBody(url, t, r.status))).catch(() => {});
     return p;
   };
 
@@ -67,8 +71,10 @@
     };
   }
 
-  // Pick the best source: a real Persian track > a manual track (translated) > auto-generated (translated).
-  function enablePersian() {
+  // Pick the best source: a real Persian track > a manual track > auto-generated. The source track is
+  // loaded *untranslated*: YouTube's own auto-translate (tlang) is heavily rate-limited (HTTP 429 even for
+  // the player), so the extension builds full sentences and translates them itself.
+  function enablePersian(force) {
     const p = player();
     if (!p || !p.setOption) return { ok: false, reason: "no-player" };
     const info = trackInfo();
@@ -79,13 +85,13 @@
       p.setOption("captions", "track", { languageCode: fa.languageCode, kind: fa.kind });
       return { ok: true, mode: "native", track: fa, info };
     }
-    if (!info.canTranslateToFa) return { ok: false, reason: "no-fa-translation", info };
-    const src = info.tracks.find((t) => !t.kind && t.translatable) || info.tracks.find((t) => t.translatable) || info.tracks[0];
-    p.setOption("captions", "track", {
-      languageCode: src.languageCode, kind: src.kind,
-      translationLanguage: { languageCode: "fa", languageName: "Persian" },
-    });
-    return { ok: true, mode: "translated", track: src, info };
+    const src = info.tracks.find((t) => !t.kind) || info.tracks.find((t) => t.kind === "asr") || info.tracks[0];
+    if (force) {
+      // the player does not refetch a track it already has: reload the captions module to force it
+      try { p.unloadModule("captions"); p.loadModule("captions"); } catch (_) {}
+    }
+    p.setOption("captions", "track", { languageCode: src.languageCode, kind: src.kind });
+    return { ok: true, mode: "source", track: src, info };
   }
 
   function setCaptionsVisible(visible) {
@@ -97,7 +103,7 @@
   window.addEventListener("message", (ev) => {
     const m = ev.data;
     if (ev.source !== window || !m || m.source !== SRC || m.dir !== "toPage") return;
-    if (m.type === "enable") post({ type: "enable-result", reqId: m.reqId, ...enablePersian() });
+    if (m.type === "enable") post({ type: "enable-result", reqId: m.reqId, ...enablePersian(!!m.force) });
     else if (m.type === "info") post({ type: "info-result", reqId: m.reqId, info: trackInfo() });
     else if (m.type === "captions-visible") setCaptionsVisible(!!m.visible);
   });

@@ -1,10 +1,15 @@
 // tiny-ava YouTube Persian dubbing controller (isolated-world content script on youtube.com).
 //
-// Flow: [dub button] -> bridge (yt-main.js, MAIN world) switches the player to Persian captions
-// (native or auto-translated) and hands us the caption file -> cues are grouped into segments ->
-// segments inside a look-ahead window are synthesized by the offscreen engine -> each one is played
-// when the video reaches its start, time-compressed if the Persian speech is longer than its slot.
-// The original audio is ducked while a segment speaks.
+// Flow: [dub button] -> bridge (yt-main.js, MAIN world) makes the player load the video's caption
+// track (Persian if it has one, else the original language, manual or auto-generated) and hands us
+// the player's own response -> words are joined into *full sentences* -> sentences shortly ahead of
+// the playhead are translated to Persian in batches (background.js) -> synthesized by the offscreen
+// engine -> each one is played when the video reaches its start, time-compressed if the Persian speech
+// is longer than its slot. The original audio is ducked while a segment speaks, and the Persian text
+// is shown as a subtitle instead of YouTube's captions.
+//
+// YouTube's own auto-translate (tlang=fa) is not used: it is heavily rate-limited (HTTP 429) and it
+// translates caption fragments, not sentences.
 (() => {
   "use strict";
   document.dispatchEvent(new CustomEvent("tiny-ava-yt-takeover"));
@@ -12,10 +17,12 @@
   const on = (t, type, fn, opts = {}) => t.addEventListener(type, fn, { ...opts, signal: life.signal });
 
   const SRC = "tiny-ava-yt";
-  const LOOKAHEAD_MS = 15000;   // synthesize segments starting within this window
-  const MAX_INFLIGHT = 3;       // segments being synthesized at once (engine is serial anyway)
-  const LATE_DROP_MS = 4000;    // a segment we are this late for is dropped, not spoken
-  const MAX_RATE = 1.7;         // max time compression of Persian speech
+  const LOOKAHEAD_MS = 15000;      // synthesize segments starting within this window
+  const TRANSLATE_AHEAD_MS = 90000; // translate sentences starting within this window
+  const TR_MAX_ITEMS = 25, TR_MAX_CHARS = 3500;
+  const MAX_INFLIGHT = 3;          // segments being synthesized at once (engine is serial anyway)
+  const LATE_DROP_MS = 4000;       // a segment we are this late for is dropped, not spoken
+  const MAX_RATE = 1.7;            // max time compression of Persian speech
   const TICK_MS = 100;
 
   const S = {
@@ -23,15 +30,22 @@
     videoId: null,
     segs: [],
     gen: 0,              // bumps on seek/new video: keys of older generations are ignored
+    loadSeq: 0,          // bumps on every load(): a stale load gives up
     playingKey: null,
     duckTimer: null,
     origVolume: null,
     weSetVolume: false,
     inAd: false,
     source: null,
+    sl: "auto",
+    translating: false,
+    trRetryAt: 0,
+    trFails: 0,
     settings: { dubDuck: 0.2 },
   };
-  const captionCache = new Map(); // videoId -> caption body in Persian (filled even when dubbing is off)
+  // every caption file the player fetched (filled even while dubbing is off), by video|lang|kind|tlang
+  const captionCache = new Map();
+  const capKey = (videoId, lang, kind, tlang) => `${videoId}|${lang}|${kind || ""}|${tlang || ""}`;
 
   chrome.storage.sync.get({ dubDuck: 0.2 }).then((s) => Object.assign(S.settings, s)).catch(() => {});
   chrome.storage.onChanged.addListener((ch, area) => {
@@ -49,37 +63,65 @@
   const waiters = new Map();
   function toPage(type, data = {}) {
     const reqId = ++reqSeq;
-    window.postMessage({ source: SRC, dir: "toPage", type, reqId, ...data }, location.origin);
+    window.postMessage({ ...data, type, reqId, source: SRC, dir: "toPage" }, location.origin);
     return new Promise((resolve) => {
       waiters.set(reqId, resolve);
       setTimeout(() => { if (waiters.delete(reqId)) resolve(null); }, 3000);
     });
   }
-  let captionWaiter = null;
+  const captionWaiters = new Set();
   on(window, "message", (ev) => {
     const m = ev.data;
     if (ev.source !== window || !m || m.source !== SRC || m.dir !== "toExt") return;
     if (m.reqId && waiters.has(m.reqId)) { waiters.get(m.reqId)(m); waiters.delete(m.reqId); return; }
-    if (m.type === "captions") {
-      const isFa = m.tlang === "fa" || (!m.tlang && /^fa/.test(m.lang));
-      if (!isFa || !m.videoId) return;
-      captionCache.set(m.videoId, m.body);
-      if (captionWaiter && captionWaiter.videoId === m.videoId) { captionWaiter.resolve(m.body); captionWaiter = null; }
+    if (m.type === "captions" && m.videoId) {
+      captionCache.set(capKey(m.videoId, m.lang, m.kind, m.tlang), m.body);
+      for (const w of captionWaiters) if (w.key === capKey(m.videoId, m.lang, m.kind, m.tlang)) { captionWaiters.delete(w); w.resolve(m.body); }
     }
   });
 
-  function waitCaptions(videoId, ms = 12000) {
-    if (captionCache.has(videoId)) return Promise.resolve(captionCache.get(videoId));
+  function waitCaptions(key, ms) {
+    if (captionCache.has(key)) return Promise.resolve(captionCache.get(key));
     return new Promise((resolve) => {
-      captionWaiter = { videoId, resolve };
-      setTimeout(() => { if (captionWaiter && captionWaiter.resolve === resolve) { captionWaiter = null; resolve(null); } }, ms);
+      const w = { key, resolve };
+      captionWaiters.add(w);
+      setTimeout(() => { if (captionWaiters.delete(w)) resolve(null); }, ms);
     });
   }
 
-  // ------------------------------------------------------------------ UI (button + status toast)
-  const ICON = `<svg viewBox="0 0 36 36" width="100%" height="100%"><path d="M9 15v6h4l5 4V11l-5 4H9z" fill="#fff"/><path d="M21 14.5a5 5 0 0 1 0 7" stroke="#fff" stroke-width="1.8" fill="none" stroke-linecap="round"/><text x="26.5" y="27" font-size="8.5" font-weight="700" fill="#fff" font-family="Tahoma,sans-serif">فا</text></svg>`;
+  // ------------------------------------------------------------------ UI (button, toast, Persian subtitle)
+  // 24px icon like the player's own buttons: speaker + "فا"
+  const ICON = `<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M2.5 9.2v5.6h3.6l4.4 3.7V5.5L6.1 9.2H2.5z" fill="#fff"/><text x="17.6" y="16.2" text-anchor="middle" font-size="10" font-weight="700" fill="#fff" font-family="AvaVazirmatn,Vazirmatn,Tahoma,sans-serif">فا</text></svg>`;
+  const CSS = `
+    .tiny-ava-dub-btn{display:inline-flex!important;align-items:center;justify-content:center;position:relative;padding:0!important;vertical-align:top;opacity:.9;
+      background:none!important;border:0!important;min-width:40px;height:100%;min-height:40px;cursor:pointer;overflow:visible}
+    .tiny-ava-dub-btn:hover{opacity:1}
+    .tiny-ava-dub-btn svg{width:24px!important;height:24px!important;flex:none;pointer-events:none}
+    .tiny-ava-dub-btn .tiny-ava-bar{position:absolute;left:50%;top:calc(50% + 14px);height:3px;width:0;border-radius:2px;background:#f00;transform:translateX(-50%);transition:width .15s}
+    .tiny-ava-dub-btn[aria-pressed="true"] .tiny-ava-bar{width:22px}
+    #movie_player.tiny-ava-dubbing .ytp-caption-window-container{display:none!important}`;
+  let sheet = null, styleEl = null;
+  function ensureStyle() {
+    if (sheet || styleEl) return;
+    try { // constructed sheet: not subject to the page's style-src CSP
+      sheet = new CSSStyleSheet();
+      sheet.replaceSync(CSS);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+    } catch (_) {
+      sheet = null;
+      styleEl = document.createElement("style");
+      styleEl.textContent = CSS;
+      document.documentElement.appendChild(styleEl);
+    }
+  }
+  function removeStyle() {
+    if (sheet) { try { document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet); } catch (_) {} sheet = null; }
+    if (styleEl) { styleEl.remove(); styleEl = null; }
+  }
+
   let btn = null;
   let toastHost = null, toastEl = null, toastTimer = null;
+  let subHost = null, subEl = null, subText = "";
 
   function ensureFont() {
     if ([...document.fonts].some((f) => f.family === "AvaVazirmatn")) return;
@@ -91,22 +133,23 @@
     const bar = document.querySelector("#movie_player .ytp-right-controls");
     if (!bar) return;
     if (btn && btn.isConnected) return;
+    ensureStyle();
+    ensureFont();
     btn = document.createElement("button");
     btn.className = "ytp-button tiny-ava-dub-btn";
     btn.setAttribute("aria-label", "دوبله فارسی (آوا)");
     btn.setAttribute("data-tooltip-title", "دوبله فارسی (آوا)");
     btn.title = "دوبله فارسی (آوا)";
-    btn.innerHTML = ICON;
-    btn.style.cssText = "position:relative;opacity:.9";
+    btn.innerHTML = ICON + '<span class="tiny-ava-bar"></span>';
     btn.addEventListener("click", (e) => { e.stopPropagation(); setEnabled(!S.enabled); });
     bar.prepend(btn);
     paintButton();
   }
 
   function paintButton() {
-    if (!btn) return;
-    btn.setAttribute("aria-pressed", String(S.enabled));
-    btn.style.background = S.enabled ? "radial-gradient(circle, rgba(20,184,166,.55) 0 55%, transparent 60%)" : "";
+    if (btn) btn.setAttribute("aria-pressed", String(S.enabled));
+    const p = player();
+    if (p) p.classList.toggle("tiny-ava-dubbing", S.enabled); // hides YouTube's own captions
   }
 
   function toast(text, ms = 3500) {
@@ -129,6 +172,27 @@
     toastEl.classList.add("show");
     clearTimeout(toastTimer);
     if (ms) toastTimer = setTimeout(() => toastEl.classList.remove("show"), ms);
+  }
+
+  function showSubtitle(text) {
+    text = text || "";
+    if (text === subText && (!text || (subHost && subHost.isConnected))) return;
+    subText = text;
+    const p = player();
+    if (!p) return;
+    if (!subHost || !subHost.isConnected) {
+      subHost = document.createElement("tiny-ava-yt-sub");
+      subHost.style.cssText = "position:absolute;left:0;right:0;bottom:64px;z-index:40;display:flex;justify-content:center;pointer-events:none;";
+      const root = subHost.attachShadow({ mode: "closed" });
+      root.innerHTML = `<style>
+        div{font:600 clamp(15px,2.3vw,30px)/1.7 "AvaVazirmatn",Vazirmatn,Tahoma,sans-serif;direction:rtl;unicode-bidi:plaintext;text-align:center;
+            color:#fff;background:rgba(8,8,8,.72);padding:2px 12px;border-radius:6px;max-width:82%;
+            display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+        div:empty{display:none}</style><div></div>`;
+      subEl = root.querySelector("div");
+      p.appendChild(subHost);
+    }
+    subEl.textContent = text;
   }
 
   // ------------------------------------------------------------------ ducking
@@ -156,6 +220,39 @@
     if (S.origVolume != null) S.origVolume = e.target.volume / Math.max(0.01, S.settings.dubDuck); // user changed volume while ducked
   }, { capture: true });
 
+  // ------------------------------------------------------------------ translation (batched, ahead of the playhead)
+  function translateAhead(tMs) {
+    if (S.translating || Date.now() < S.trRetryAt || !S.segs.length) return null;
+    const segs = S.segs;
+    const batch = [];
+    let chars = 0;
+    for (const s of segs) {
+      if (s.end <= tMs || s.text != null) { if (batch.length) break; else continue; } // a contiguous run only
+      if (s.start > tMs + TRANSLATE_AHEAD_MS || batch.length >= TR_MAX_ITEMS || chars + s.src.length > TR_MAX_CHARS) break;
+      batch.push(s);
+      chars += s.src.length;
+    }
+    if (!batch.length) return null;
+    S.translating = true;
+    return chrome.runtime.sendMessage({ target: "bg", cmd: "translate", sl: S.sl, texts: batch.map((s) => s.src) })
+      .then((r) => {
+        if (!r || !r.ok || !Array.isArray(r.fa)) throw new Error((r && r.message) || "no response");
+        if (S.segs !== segs) return;
+        batch.forEach((s, i) => {
+          s.text = String(r.fa[i] || "").trim();
+          if (!s.text) s.state = "failed";
+        });
+        S.trFails = 0;
+      })
+      .catch((e) => {
+        S.trFails++;
+        S.trRetryAt = Date.now() + Math.min(30000, 2000 * 2 ** S.trFails);
+        console.warn("tiny-ava: translate failed", e);
+        if (S.enabled && S.trFails === 2) toast("ترجمه‌ی زیرنویس با خطا روبه‌رو شد؛ دوباره تلاش می‌کنم…", 4000);
+      })
+      .finally(() => { S.translating = false; });
+  }
+
   // ------------------------------------------------------------------ dubbing core
   function resetSegments() {
     const pending = S.segs.filter((s) => s.state === "preparing" || s.state === "ready").map(keyOf);
@@ -165,37 +262,57 @@
     S.playingKey = null;
     duck(false);
     const t = (video()?.currentTime || 0) * 1000;
-    for (const s of S.segs) s.state = s.end < t ? "done" : "idle";
+    for (const s of S.segs) if (s.state !== "failed" || s.text) s.state = s.end < t ? "done" : "idle";
   }
 
   async function load() {
     const p = player();
     if (!p) return;
+    const seq = ++S.loadSeq;
+    const stale = () => !S.enabled || seq !== S.loadSeq;
     toast("در حال آماده‌سازی دوبله فارسی…", 0);
     const res = await toPage("enable");
-    if (!S.enabled) return;
+    if (stale()) return;
     if (!res || !res.ok) {
       const reason = res && res.reason;
       toast(reason === "no-captions" ? "این ویدیو زیرنویس (حتی خودکار) ندارد؛ دوبله ممکن نیست."
-        : reason === "no-fa-translation" ? "ترجمه‌ی خودکار به فارسی برای این ویدیو در دسترس نیست."
         : "پلیر یوتیوب هنوز آماده نیست؛ دوباره امتحان کنید.", 6000);
       setEnabled(false, true);
       return;
     }
+    const native = res.mode === "native";
     S.videoId = res.info.videoId;
-    S.source = res.mode === "native" ? "زیرنویس فارسی" : `ترجمه‌ی خودکار از ${res.track.name}`;
-    const body = await waitCaptions(S.videoId);
-    if (!S.enabled || (res.info.videoId !== S.videoId)) return;
+    S.sl = native ? "fa" : "auto";
+    S.source = native ? "زیرنویس فارسی" : `ترجمه از ${res.track.name}`;
+    const key = capKey(S.videoId, res.track.languageCode, res.track.kind, "");
+    let body = await waitCaptions(key, 6000);
+    if (stale()) return;
+    if (!body) { // the player may have had the track before we were listening: make it fetch again
+      await toPage("enable", { force: true });
+      body = await waitCaptions(key, 9000);
+      if (stale()) return;
+    }
     if (!body) {
-      toast("زیرنویس فارسی دریافت نشد. یک بار زیرنویس (CC) را روشن/خاموش کنید و دوباره امتحان کنید.", 7000);
+      toast("زیرنویس ویدیو دریافت نشد. صفحه را رفرش کنید و دوباره امتحان کنید.", 7000);
       setEnabled(false, true);
       return;
     }
-    let cues = [];
-    try { cues = AvaCaptions.parse(body); } catch (e) { console.warn("tiny-ava: caption parse failed", e); }
-    S.segs = AvaCaptions.segment(cues).map((s) => ({ ...s, state: "idle", durMs: 0 }));
-    if (!S.segs.length) { toast("زیرنویس خالی بود.", 5000); setEnabled(false, true); return; }
+    let sentences = [];
+    try { sentences = AvaCaptions.toSentences(AvaCaptions.parseWords(body)); } catch (e) { console.warn("tiny-ava: caption parse failed", e); }
+    if (!sentences.length) { toast("زیرنویس این ویدیو متنی برای گفتن ندارد.", 5000); setEnabled(false, true); return; }
+    S.segs = sentences.map((s) => ({ ...s, src: s.text, text: native ? s.text : null, state: "idle", durMs: 0 }));
+    S.trFails = 0; S.trRetryAt = 0;
     resetSegments();
+    if (!native) {
+      toast("در حال ترجمه‌ی زیرنویس…", 0);
+      await translateAhead((video()?.currentTime || 0) * 1000);
+      if (stale()) return;
+      if (!S.segs.some((s) => s.text)) {
+        toast("ترجمه‌ی زیرنویس انجام نشد (اتصال به Google Translate). کمی بعد دوباره امتحان کنید.", 7000);
+        setEnabled(false, true);
+        return;
+      }
+    }
     toast(`دوبله‌ی فارسی فعال شد <b>·</b> ${S.source}`, 4000);
   }
 
@@ -209,15 +326,24 @@
       if (ad) { send({ cmd: "dub-stop-audio" }); S.playingKey = null; duck(false); }
       else resetSegments(); // back from the ad: same as a seek
     }
-    if (ad || v.paused || v.seeking) return;
+    if (ad) { showSubtitle(""); return; }
     const t = v.currentTime * 1000;
     const rate = v.playbackRate || 1;
 
-    // 1) synthesize ahead (in order), at most MAX_INFLIGHT at a time
+    // Persian subtitle: the sentence being spoken, else the one whose time it is
+    const cur = S.segs.find((s) => `${S.gen}:${s.id}` === S.playingKey) ||
+                S.segs.find((s) => s.text && s.start <= t && t <= s.end + 400);
+    showSubtitle(cur ? cur.text : "");
+
+    if (v.paused || v.seeking) return;
+    translateAhead(t);
+
+    // 1) synthesize ahead (in order), at most MAX_INFLIGHT at a time; only translated sentences
     let inflight = S.segs.filter((s) => s.state === "preparing").length;
     for (const s of S.segs) {
       if (inflight >= MAX_INFLIGHT || s.start > t + LOOKAHEAD_MS * rate) break;
       if (s.state === "idle" && s.end > t) {
+        if (!s.text) break; // keep order: wait for its translation
         s.state = "preparing";
         inflight++;
         send({ cmd: "dub-prepare", key: keyOf(s), text: s.text });
@@ -233,7 +359,7 @@
     const next = S.segs[i + 1];
     if (next && next.start <= t + 60 && seg.state !== "ready") { seg.state = "done"; return; }
     if (t - seg.start > LATE_DROP_MS * rate && seg.state !== "ready") { seg.state = "done"; return; }
-    if (seg.state !== "ready") return; // still synthesizing: wait (it will be compressed more)
+    if (seg.state !== "ready") return; // still translating/synthesizing: wait (it will be compressed more)
     const slotEnd = next ? next.start : seg.end + 800;
     const slotMs = Math.max(300, (slotEnd - t) / rate);
     const r = AvaCaptions.fitRate(seg.durMs, slotMs * 0.95, MAX_RATE);
@@ -255,6 +381,15 @@
     else if (msg.kind === "ended" && S.playingKey === msg.key) { seg.state = "done"; S.playingKey = null; duck(false); tick(); }
   });
 
+  function stopDubbing() {
+    S.loadSeq++;
+    S.segs = [];
+    S.playingKey = null;
+    S.gen++;
+    duck(false);
+    showSubtitle("");
+  }
+
   function setEnabled(onOff, silent = false) {
     if (S.enabled === onOff) return;
     S.enabled = onOff;
@@ -265,10 +400,7 @@
       load();
     } else {
       send({ cmd: "dub-end" });
-      S.segs = [];
-      S.playingKey = null;
-      S.gen++;
-      duck(false);
+      stopDubbing();
       if (!silent) toast("دوبله‌ی فارسی خاموش شد.", 2000);
     }
   }
@@ -283,10 +415,7 @@
     mountButton();
     if (!S.enabled) return;
     send({ cmd: "dub-stop-audio" });
-    S.segs = [];
-    S.playingKey = null;
-    S.gen++;
-    duck(false);
+    stopDubbing();
     if (/\/watch|\/shorts\//.test(location.pathname)) setTimeout(() => { if (S.enabled) load(); }, 1200);
   });
 
@@ -296,6 +425,10 @@
     life.abort();
     if (btn) btn.remove();
     if (toastHost) toastHost.remove();
+    if (subHost) subHost.remove();
+    const p = player();
+    if (p) p.classList.remove("tiny-ava-dubbing");
+    removeStyle();
   }
   on(document, "tiny-ava-yt-takeover", teardown);
 
