@@ -21,8 +21,9 @@
   ];
   const CILLA_SPEAKERS = VOICES.filter((v) => v.engine === CILLA).map((v) => v.speaker);
   const DEFAULT_VOICE = "natural";
+  const DEFAULT_DUB_VOICE = "cilla-voice1"; // female, Cilla Mini (falls back to "natural" when not installed)
   const byId = (id) => VOICES.find((v) => v.id === id) || VOICES[0];
-  const api = { VOICES, DEFAULT_VOICE, byId, CILLA_SPEAKERS, CILLA_PROBE: "cilla/model/config.json" };
+  const api = { VOICES, DEFAULT_VOICE, DEFAULT_DUB_VOICE, byId, CILLA_SPEAKERS, CILLA_PROBE: "cilla/model/config.json" };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.AvaVoices = api;
 })(typeof self !== "undefined" ? self : this);

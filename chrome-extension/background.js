@@ -14,6 +14,23 @@ async function getSettings() {
   return { ...s, engine: v.engine, model: v.model, speaker: v.speaker };
 }
 
+// Video dubbing has its own voice (default: Cilla Mini female) and uses that voice's own prosody preset.
+let cillaInstalled = null;
+async function hasCilla() {
+  if (cillaInstalled === null) {
+    cillaInstalled = await fetch(chrome.runtime.getURL(AvaVoices.CILLA_PROBE), { method: "HEAD" }).then((r) => r.ok, () => false);
+  }
+  return cillaInstalled;
+}
+async function getDubSettings() {
+  const base = await getSettings();
+  const { dubVoice } = await chrome.storage.sync.get({ dubVoice: AvaVoices.DEFAULT_DUB_VOICE });
+  let v = AvaVoices.byId(dubVoice);
+  if (v.engine === "cilla" && !(await hasCilla())) v = AvaVoices.byId("natural");
+  return { ...base, voice: v.id, engine: v.engine, model: v.model, speaker: v.speaker,
+           speed: v.speed, pitch: v.pitch, pitchRange: v.pitchRange, pauseMs: 0 };
+}
+
 const NO_ENGINE = Symbol("no-engine");
 let creating = null;
 async function hasOffscreen() {
@@ -35,7 +52,7 @@ async function ensureOffscreen() {
 async function toOffscreen(msg, { create = false } = {}) {
   if (create) await ensureOffscreen();
   else if (!(await hasOffscreen())) return NO_ENGINE;
-  return chrome.runtime.sendMessage({ target: "offscreen", ...msg }).catch(() => undefined);
+  return chrome.runtime.sendMessage({ ...msg, target: "offscreen" }).catch(() => undefined);
 }
 
 async function speak(text, tabId, frameId = 0, overrides = null) {
@@ -57,6 +74,8 @@ function setBadge(state) {
   chrome.action.setBadgeText({ text: on ? (state === "paused" ? "❚❚" : "▶") : "" });
 }
 
+let dubChain = Promise.resolve();
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.target !== "bg") return;
 
@@ -67,8 +86,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.event === "dub") {
+    sendToTab(msg.tabId, { type: "ava-dub", ...msg }, msg.frameId);
+    return;
+  }
+
   const tabId = sender.tab ? sender.tab.id : msg.tabId ?? null;
   const frameId = sender.tab ? sender.frameId : 0;
+
+  // Video dubbing commands keep their order (start must reach the engine before the first prepare).
+  if (typeof msg.cmd === "string" && msg.cmd.startsWith("dub-")) {
+    dubChain = dubChain.then(async () => {
+      if (msg.cmd === "dub-start") {
+        const settings = await getDubSettings();
+        await toOffscreen({ cmd: "dub-start", tabId, frameId, settings }, { create: true });
+      } else {
+        await toOffscreen({ ...msg });
+      }
+    }).catch(() => {});
+    return;
+  }
+
   switch (msg.cmd) {
     case "speak": speak(msg.text, tabId, frameId); break;
     case "preview": { // popup voice card: speak a sample with that voice, without saving it
@@ -89,15 +127,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // Live settings changes (speed/pitch/volume) apply to the reading in progress.
 chrome.storage.onChanged.addListener(async (_changes, area) => {
   if (area !== "sync") return;
-  toOffscreen({ cmd: "settings", settings: await getSettings() });
+  toOffscreen({ cmd: "settings", settings: await getSettings(), dubSettings: await getDubSettings() });
 });
 
 // Tabs that were already open when the extension was installed/updated have no (or an orphaned)
 // content script: inject a fresh one so the button works without a page refresh.
 async function injectIntoOpenTabs() {
   const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*", "file:///*"] });
-  await Promise.all(tabs.map((t) =>
-    chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["content.js"] }).catch(() => {})));
+  await Promise.all(tabs.map(async (t) => {
+    await chrome.scripting.executeScript({ target: { tabId: t.id, allFrames: true }, files: ["content.js"] }).catch(() => {});
+    if (/^https:\/\/(www|m)\.youtube\.com\//.test(t.url || "")) {
+      await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["yt-main.js"], world: "MAIN" }).catch(() => {});
+      await chrome.scripting.executeScript({ target: { tabId: t.id }, files: ["yt-captions.js", "yt-dub.js"] }).catch(() => {});
+    }
+  }));
 }
 
 chrome.runtime.onInstalled.addListener(() => {

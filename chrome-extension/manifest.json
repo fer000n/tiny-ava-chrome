@@ -3,7 +3,7 @@
   "name": "آوا — متن به گفتار فارسی (tiny-ava)",
   "short_name": "آوا",
   "version": "1.0.0",
-  "description": "متن فارسی انتخاب‌شده را جمله‌به‌جمله و کاملاً آفلاین با مدل tiny-ava بخوانید.",
+  "description": "متن فارسی را جمله‌به‌جمله و آفلاین بخوانید؛ ویدیوهای یوتیوب را با دوبله‌ی فارسی ببینید.",
   "minimum_chrome_version": "116",
   "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
   "permissions": ["offscreen", "storage", "contextMenus", "scripting"],
@@ -20,6 +20,17 @@
       "js": ["content.js"],
       "run_at": "document_idle",
       "all_frames": true
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["yt-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["yt-captions.js", "yt-dub.js"],
+      "run_at": "document_idle"
     }
   ],
   "web_accessible_resources": [

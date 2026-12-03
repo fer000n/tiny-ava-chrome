@@ -123,7 +123,7 @@ let idleTimer = null;
 
 function touchIdle() {
   clearTimeout(idleTimer);
-  idleTimer = setTimeout(() => { if (!session) window.close(); }, IDLE_CLOSE_MS);
+  idleTimer = setTimeout(() => { if (!session && !dub) window.close(); }, IDLE_CLOSE_MS);
 }
 
 function emit(s, state, extra = {}) {
@@ -242,18 +242,113 @@ async function setPaused(paused) {
   emit(session, paused ? "paused" : "playing");
 }
 
+// ---------------------------------------------------------------- video dubbing (YouTube)
+// The content script owns the timing (it watches video.currentTime); this side only
+//   prepare(key, text)  -> synthesize ahead of time, report the duration
+//   play(key, rate)     -> play now, time-compressed by `rate` (pitch kept) so it fits the cue slot
+// Audio has its own AudioContext so pausing the video never touches selection reading and vice versa.
+let dub = null;
+let dubCtx = null;
+
+function dubEmit(kind, data = {}) {
+  if (!dub) return;
+  chrome.runtime.sendMessage({ target: "bg", event: "dub", tabId: dub.tabId, frameId: dub.frameId, kind, ...data }).catch(() => {});
+}
+
+function dubStopAudio() {
+  if (dub && dub.src) { try { dub.src.onended = null; dub.src.stop(); } catch (_) {} dub.src = null; }
+}
+
+function dubEnd() {
+  if (!dub) return;
+  dubStopAudio();
+  cancelJobs([...dub.jobs.values()]);
+  dub = null;
+  touchIdle();
+}
+
+const dubHandlers = {
+  "dub-start"(msg) {
+    if (session) endSession(session, false);
+    if (dub) dubEnd();
+    dub = { tabId: msg.tabId, frameId: msg.frameId, settings: msg.settings, jobs: new Map(), ready: new Map(), src: null };
+    clearTimeout(idleTimer);
+    if (!dubCtx) dubCtx = new AudioContext({ latencyHint: "interactive" });
+    dubCtx.resume();
+  },
+  "dub-prepare"(msg) {
+    if (!dub || dub.jobs.has(msg.key) || dub.ready.has(msg.key)) return;
+    const d = dub;
+    const text = AvaText.normalize(AvaText.stripNoise(msg.text), { dictionary: d.settings.dictionary });
+    if (!text) { dubEmit("failed", { key: msg.key }); return; }
+    const job = requestSynth(text, d.settings);
+    d.jobs.set(msg.key, job);
+    job.promise.then((r) => {
+      if (dub !== d || d.jobs.get(msg.key) !== job) return;
+      d.jobs.delete(msg.key);
+      d.ready.set(msg.key, r);
+      dubEmit("ready", { key: msg.key, durMs: Math.round((r.audio.length / r.sampleRate) * 1000), synthMs: Math.round(r.ms) });
+    }, (e) => {
+      if (dub !== d || d.jobs.get(msg.key) !== job) return;
+      d.jobs.delete(msg.key);
+      if (!e.cancelled) dubEmit("failed", { key: msg.key, message: String(e.message || e) });
+    });
+  },
+  "dub-cancel"(msg) {
+    if (!dub) return;
+    const drop = [];
+    for (const k of msg.keys || []) {
+      const j = dub.jobs.get(k);
+      if (j) { drop.push(j); dub.jobs.delete(k); }
+      dub.ready.delete(k);
+    }
+    cancelJobs(drop);
+  },
+  "dub-play"(msg) {
+    if (!dub) return;
+    const r = dub.ready.get(msg.key);
+    if (!r) { dubEmit("failed", { key: msg.key, message: "not ready" }); return; }
+    dubStopAudio();
+    const rate = Math.max(1, Math.min(2.5, msg.rate || 1));
+    const wave = rate > 1.02 ? AvaDSP.timeStretch(r.audio, rate, r.sampleRate) : r.audio;
+    const buf = dubCtx.createBuffer(1, wave.length, r.sampleRate);
+    buf.copyToChannel(wave, 0);
+    const src = dubCtx.createBufferSource();
+    src.buffer = buf;
+    const gain = dubCtx.createGain();
+    gain.gain.value = dub.settings.volume ?? 1;
+    src.connect(gain).connect(dubCtx.destination);
+    const d = dub;
+    src.onended = () => { if (dub === d && d.src === src) { d.src = null; dubEmit("ended", { key: msg.key }); } };
+    d.src = src;
+    if (dubCtx.state === "suspended") dubCtx.resume();
+    src.start();
+    d.ready.delete(msg.key); // one-shot: free memory
+    dubEmit("playing", { key: msg.key, durMs: Math.round((wave.length / r.sampleRate) * 1000) });
+  },
+  "dub-stop-audio"() { dubStopAudio(); },
+  "dub-pause"() { if (dubCtx) dubCtx.suspend(); },
+  "dub-resume"() { if (dubCtx) dubCtx.resume(); },
+  "dub-end"() { dubEnd(); },
+};
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.target !== "offscreen") return;
+  if (dubHandlers[msg.cmd]) { dubHandlers[msg.cmd](msg); return; }
   switch (msg.cmd) {
     case "speak": speak(msg.text, msg.tabId, msg.frameId, msg.settings); break;
     case "stop": if (session) endSession(session, false); break;
-    case "stopIfTab": if (session && session.tabId === msg.tabId) endSession(session, false); break;
+    case "stopIfTab":
+      if (session && session.tabId === msg.tabId) endSession(session, false);
+      if (dub && dub.tabId === msg.tabId) dubEnd();
+      break;
     case "pause": setPaused(true); break;
     case "resume": setPaused(false); break;
     case "toggle": if (session) setPaused(audioCtx && audioCtx.state !== "suspended"); break;
     case "skip": skip(msg.delta | 0); break;
     case "settings":
       // Prosody changes apply from the next synthesized sentence; a voice-model change drops the look-ahead.
+      if (dub && msg.dubSettings) dub.settings = msg.dubSettings;
       if (session) {
         const modelChanged = session.settings.engine !== msg.settings.engine || session.settings.model !== msg.settings.model || session.settings.speaker !== msg.settings.speaker;
         session.settings = msg.settings;

@@ -49,6 +49,17 @@
     <label class="check"><input type="checkbox" id="persianOnly"> فقط برای متن‌هایی که حروف فارسی دارند</label>
   </details>
 
+  <details class="card" open>
+    <summary>دوبله‌ی یوتیوب</summary>
+    <p class="hint">در یوتیوب روی دکمه‌ی <b>فا</b> در نوار پلیر بزنید تا زیرنویس فارسی (یا ترجمه‌ی خودکار) هم‌زمان خوانده شود.</p>
+    <label>صدای دوبله
+      <select id="dubVoice"></select>
+    </label>
+    <label>صدای اصلی ویدیو هنگام دوبله <output id="dubDuckVal"></output>
+      <input type="range" id="dubDuck" min="0" max="0.6" step="0.05">
+    </label>
+  </details>
+
   <details class="card">
     <summary>دیکشنری تلفظ</summary>
     <p class="hint">هر خط: <code>کلمه = تلفظ</code> — مثلاً <code>GitHub = گیت‌هاب</code> یا <code>تست = تُست</code></p>

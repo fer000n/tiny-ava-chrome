@@ -96,6 +96,22 @@ async function init() {
     });
   }
   renderVoices();
+
+  // YouTube dubbing
+  const dub = await chrome.storage.sync.get({ dubVoice: AvaVoices.DEFAULT_DUB_VOICE, dubDuck: 0.2 });
+  const sel = $("dubVoice");
+  for (const v of VOICES) {
+    if (v.engine === "cilla" && !cillaAvailable) continue;
+    sel.add(new Option(`${v.name} — ${v.group}`, v.id));
+  }
+  sel.value = [...sel.options].some((o) => o.value === dub.dubVoice) ? dub.dubVoice : "natural";
+  sel.addEventListener("change", () => chrome.storage.sync.set({ dubVoice: sel.value }));
+  const duckFmt = (v) => fa(Math.round(v * 100)) + "٪";
+  $("dubDuck").value = dub.dubDuck;
+  $("dubDuckVal").textContent = duckFmt(dub.dubDuck);
+  $("dubDuck").addEventListener("input", () => { $("dubDuckVal").textContent = duckFmt($("dubDuck").value); });
+  $("dubDuck").addEventListener("change", () => chrome.storage.sync.set({ dubDuck: Number($("dubDuck").value) }));
+
   for (const k of ["showButton", "persianOnly"]) {
     $(k).checked = !!current[k];
     $(k).addEventListener("change", () => chrome.storage.sync.set({ [k]: $(k).checked }));
